@@ -4149,6 +4149,9 @@ static const char *CLEAR_UAV_SOURCE =
     "kernel void clear_buf_u32(device uint *dst [[buffer(0)]], constant ClearUavArgs &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
     "    if (id < a.w) { uint ch = max(a.channels, 1u); dst[id] = a.v[id % ch]; }\n"
     "}\n"
+    "kernel void clear_buf_u32x4(device uint4 *dst [[buffer(0)]], constant uint4 &pattern [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
+    "    dst[id] = pattern;\n"
+    "}\n"
     "kernel void clear_tex2d_f(texture2d<float, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    if (p.x < a.w && p.y < a.h) d.write(as_type<float4>(a.v), uint2(a.x0 + p.x, a.y0 + p.y));\n"
     "}\n"
@@ -4547,6 +4550,8 @@ static id<MTLTexture> ensure_mfx_unit_exp(void)
 
 struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels; };
 
+static id<MTLComputePipelineState> clear_u32x4;
+
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
     static id<MTLComputePipelineState> made[11];
@@ -4561,6 +4566,12 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
             @"clear_tex3d_f", @"clear_tex3d_u", @"clear_tex3d_i",
             @"scale_tex3d_f"
         };
+        const char *opt = getenv("WINMAC_METAL_VECTOR_CLEAR");
+        if (opt && atoi(opt) && [device supportsFamily:MTLGPUFamilyApple7]) {
+            id<MTLFunction> f = [l newFunctionWithName:@"clear_buf_u32x4"];
+            if (f) clear_u32x4 = [device newComputePipelineStateWithFunction:f error:&e];
+            if (!clear_u32x4) fprintf(stderr, "winmac_metal: vector clear unavailable, using scalar clears\n");
+        }
         for (int i = 0; i < 11; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
@@ -4568,6 +4579,18 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
         }
     });
     return mode < 11 ? made[mode] : nil;
+}
+
+// One thread per complete uint4. A partial vector or a three-word pattern needs the scalar kernel.
+static int vector_clear_pattern(struct clear_uav_args *a, u64 offset)
+{
+    if (a->w < 16384 || (a->w & 3) || (offset & 15)) return 0;
+    if (a->channels == 1) a->v[1] = a->v[0];
+    if (a->channels == 1 || a->channels == 2) {
+        a->v[2] = a->v[0];
+        a->v[3] = a->v[1];
+    } else if (a->channels != 4) return 0;
+    return 1;
 }
 
 // K_CLEAR_RECT: ClearRenderTargetView of a rectangle of a target no compute clear can write (made without
@@ -7467,14 +7490,19 @@ static NTSTATUS submit(void *p)
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
+                    int vector = clear_u32x4 && vector_clear_pattern(&ca, o[2]);
+                    if (vector) cp = clear_u32x4;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
-                    [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    if (vector)
+                        [compute dispatchThreads:MTLSizeMake(ca.w / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    else
+                        [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     compute_dirty = 1;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;

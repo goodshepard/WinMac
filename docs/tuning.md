@@ -90,6 +90,11 @@ To compare the compute pack, build with `tools/macos/winmac.sh --version` and ru
 
 On native Metal, `WINMAC_METAL_LIGHTING_OPT=1` (default) enables compiler cleanup for two classified lighting gather shaders. Each gets a separate cache entry on first use. Set `WINMAC_METAL_LIGHTING_OPT=0` to restore the original translations. Ray counts, shadow resolution and MetalFX settings stay the same.
 
+Set `WINMAC_METAL_VECTOR_CLEAR=1` to try four-word buffer clears on Apple Silicon. For 1, 2 or 4 channels, the
+bridge repeats the pattern once on the CPU and dispatches one thread per 16 bytes. The offset and size must be
+multiples of 16 bytes and the size at least 64 KiB. Other clears keep their existing paths. This is off by default.
+Run `sh tools/macos/tests/vector-clear.sh` to compare both paths on your GPU.
+
 Set `WINMAC_METAL_REFLECTION_OPT=1` to test the same compiler cleanup on 16 reflection material shaders. Each selected shader compiles once into a separate cache entry. This switch is independent of `WINMAC_METAL_LIGHTING_OPT`. Set `WINMAC_METAL_REFLECTION_OPT=0` (default) to use the original translations.
 
 On native Metal, a pipeline the title made for one colour format that draws into an attachment of another (the phone camera's copy shader is made for R10G10B10A2 and draws into an R11G11B10 target) is made again for the attachment's format, once for each set of formats; without it the camera picture is covered in saturated per-pixel colour noise. `WINMAC_METAL_RT_VARIANTS=0` keeps the title's pipeline, for comparing or troubleshooting.
